@@ -168,8 +168,13 @@ function resolveSafeWorkspacePath(
   filePath: string, workspaceRoot: string, purpose: string, fsModule: typeof fs, allowMissing = false
 ): string {
   const rootReal = fsModule.realpathSync(workspaceRoot);
-  const rootAbsolute = path.resolve(workspaceRoot);
-  const relative = path.relative(rootAbsolute, path.resolve(filePath));
+  const candidate = path.resolve(filePath);
+  // Accept either the caller's lexical workspace path (which may traverse a
+  // root symlink such as /tmp on macOS) or a previously canonicalized path.
+  let relative = path.relative(rootReal, candidate);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    relative = path.relative(path.resolve(workspaceRoot), candidate);
+  }
   if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
     throw new Error('Refusing to modify ' + purpose + ': path is outside the workspace.');
   }
@@ -711,6 +716,7 @@ export function applyControlledRemediation(
   let envExampleWasNewlyCreated = false;
   const envPath = path.join(workspaceRoot, '.env');
   const gitignorePath = path.join(workspaceRoot, '.gitignore');
+  const envExamplePath = path.join(workspaceRoot, '.env.example');
 
   try {
     if (!fsModule.existsSync(targetFile)) {
