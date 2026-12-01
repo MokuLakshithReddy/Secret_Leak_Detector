@@ -38,7 +38,7 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/sld-pr/${PR_NUMBER}"
+          git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/sld-pr/${PR_NUMBER}"
           ACTUAL_HEAD="$(git rev-parse "refs/remotes/sld-pr/${PR_NUMBER}")"
           test "$ACTUAL_HEAD" = "$EXPECTED_HEAD" || { echo "::error::Fetched PR head does not match event SHA."; exit 1; }
       - name: Scan changed PR blobs with trusted scanner

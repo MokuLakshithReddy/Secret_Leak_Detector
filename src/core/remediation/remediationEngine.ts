@@ -258,7 +258,13 @@ export function atomicWriteWorkspaceFile(
     if (!openedStat.isFile() || openedStat.nlink > 1) throw new Error('Temporary file is not a regular single-link file.');
     if (options.protectAsSecret) {
       secretProtection = enforceEnvFilePermissions(temporaryPath, fsModule, targetPlatform, cpModule);
-      if (!secretProtection.enforced) throw new Error('Could not enforce private file permissions. No credential was written.');
+      if (!secretProtection.enforced) {
+        throw new Error(
+          'Could not enforce private .env permissions (' +
+          (secretProtection.details || 'unsupported filesystem') +
+          '). No credential was written.'
+        );
+      }
     }
     fsModule.writeFileSync(fd, content, 'utf8');
     fsModule.fsyncSync(fd);
@@ -294,7 +300,12 @@ export function atomicWriteWorkspaceFile(
     }
     if (options.protectAsSecret) {
       secretProtection = enforceEnvFilePermissions(targetPath, fsModule, targetPlatform, cpModule);
-      if (!secretProtection.enforced) throw new Error('Private file permissions were not retained after atomic replacement.');
+      if (!secretProtection.enforced) {
+        throw new Error(
+          'Could not retain private .env permissions after atomic replacement (' +
+          (secretProtection.details || 'unsupported filesystem') + ').'
+        );
+      }
     }
     try {
       const dirFd = fsModule.openSync(directory, fsModule.constants.O_RDONLY);
@@ -847,7 +858,10 @@ export function applyControlledRemediation(
     // Source file
     if (originalFileContent !== null) {
       try {
-        atomicWrite(safeTargetFile, originalFileContent);
+        let currentContent: string | null = null;
+        try { currentContent = fsModule.readFileSync(safeTargetFile, 'utf8'); }
+        catch (readErr: any) { if (readErr?.code !== 'ENOENT') throw readErr; }
+        if (currentContent !== originalFileContent) atomicWrite(safeTargetFile, originalFileContent);
         const restored = fsModule.readFileSync(safeTargetFile, 'utf8');
         if (restored !== originalFileContent) {
           rollbackFailures.push(`source file restored with mismatched content (${targetFile})`);
@@ -866,9 +880,12 @@ export function applyControlledRemediation(
       } catch (rbErr: any) {
         rollbackFailures.push(`.env delete failed: ${rbErr.message}`);
       }
-    } else if (originalEnvContent !== null && fsModule.existsSync(envPath)) {
+    } else if (originalEnvContent !== null) {
       try {
-        atomicWrite(safeEnvPath, originalEnvContent, true);
+        let currentContent: string | null = null;
+        try { currentContent = fsModule.readFileSync(safeEnvPath, 'utf8'); }
+        catch (readErr: any) { if (readErr?.code !== 'ENOENT') throw readErr; }
+        if (currentContent !== originalEnvContent) atomicWrite(safeEnvPath, originalEnvContent, true);
       } catch (rbErr: any) {
         rollbackFailures.push(`.env restore failed: ${rbErr.message}`);
       }
@@ -883,9 +900,12 @@ export function applyControlledRemediation(
       } catch (rbErr: any) {
         rollbackFailures.push(`.gitignore delete failed: ${rbErr.message}`);
       }
-    } else if (originalGitignoreContent !== null && fsModule.existsSync(gitignorePath)) {
+    } else if (originalGitignoreContent !== null) {
       try {
-        atomicWrite(safeGitignorePath, originalGitignoreContent);
+        let currentContent: string | null = null;
+        try { currentContent = fsModule.readFileSync(safeGitignorePath, 'utf8'); }
+        catch (readErr: any) { if (readErr?.code !== 'ENOENT') throw readErr; }
+        if (currentContent !== originalGitignoreContent) atomicWrite(safeGitignorePath, originalGitignoreContent);
       } catch (rbErr: any) {
         rollbackFailures.push(`.gitignore restore failed: ${rbErr.message}`);
       }
@@ -901,9 +921,12 @@ export function applyControlledRemediation(
       } catch (rbErr: any) {
         rollbackFailures.push(`.env.example delete failed: ${rbErr.message}`);
       }
-    } else if (originalEnvExampleContent !== null && fsModule.existsSync(envExamplePath)) {
+    } else if (originalEnvExampleContent !== null) {
       try {
-        atomicWrite(safeEnvExamplePath, originalEnvExampleContent);
+        let currentContent: string | null = null;
+        try { currentContent = fsModule.readFileSync(safeEnvExamplePath, 'utf8'); }
+        catch (readErr: any) { if (readErr?.code !== 'ENOENT') throw readErr; }
+        if (currentContent !== originalEnvExampleContent) atomicWrite(safeEnvExamplePath, originalEnvExampleContent);
       } catch (rbErr: any) {
         rollbackFailures.push(`.env.example restore failed: ${rbErr.message}`);
       }

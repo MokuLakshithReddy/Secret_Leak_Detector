@@ -47,3 +47,8 @@ The local pre-commit hook is a developer guardrail and can be bypassed with `git
 The trusted PR workflow uses `pull_request_target`, so its code must remain trusted and must never check out, install, or execute code from the PR. The scanner and workflow are built from the target-branch commit. The initial PR that adds the trusted workflow is a bootstrap exception: it cannot run that workflow until the workflow is merged. Require maintainer review for this bootstrap change and configure branch rules to require the Trusted PR Secret Scan check after merge.
 
 The committed evaluation corpus is synthetic and author-labelled. It is useful for reproducibility and regression testing, but it is not independent production-accuracy validation. [Issue #46](https://github.com/MokuLakshithReddy/Secret_Leak_Detector/issues/46) remains open until an independent reviewer completes and signs the protocol. Local scans do not contact providers to prove that a credential is currently active or revoked; rotate any exposed credential.
+
+
+## Trusted pull-request scan coverage
+
+The trusted PR scan calls the scanner core directly on every changed regular-file Git blob. It does not load `.sldignore` or the interactive CLI's default ignore globs, so changed lockfiles and generated build artifacts are inspected. Unsupported dense binary content, Git LFS pointers, symlinks, submodules, unreadable blobs, and size-limit violations fail closed rather than being silently treated as clean.
