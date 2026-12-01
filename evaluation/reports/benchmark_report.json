@@ -118,5 +118,8 @@
       "fpr": "20.8%",
       "adversarialRate": "58.3%"
     }
-  ]
+  ],
+  "evidenceStatus": "HISTORICAL_INTERNAL_SNAPSHOT_NOT_INDEPENDENTLY_REVIEWED",
+  "historicalNotice": "Historical 25-sample author-run internal benchmark snapshot (2026-10-08). Retained for provenance only; it is not an independent evaluation or a production-accuracy guarantee.",
+  "supersededForCurrentHeldOutEvaluationBy": "evaluation/reports/held_out_results.json"
 }
