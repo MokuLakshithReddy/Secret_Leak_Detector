@@ -1,0 +1,3 @@
+/.github/workflows/** @MokuLakshithReddy
+/scripts/scan-changed-objects.js @MokuLakshithReddy
+/src/core/remediation/remediationEngine.ts @MokuLakshithReddy

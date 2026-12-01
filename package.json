@@ -238,7 +238,8 @@
     "verify:package": "node scripts/verify-npm-package.js",
     "sbom": "node scripts/generate-sbom.js",
     "verify:sbom": "node scripts/generate-sbom.js --verify",
-    "test:changed-scan": "node scripts/scan-changed-files.js --self-test"
+    "test:changed-scan": "node scripts/scan-changed-files.js --self-test",
+    "test:changed-objects": "node scripts/scan-changed-objects.js --self-test"
   },
   "devDependencies": {
     "@cyclonedx/cyclonedx-library": "^10.5.1",

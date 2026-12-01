@@ -379,3 +379,8 @@ npm run build
 ## 📄 License
 
 Proprietary License. All rights reserved © 2026 Moku Lakshith Reddy. See [LICENSE](LICENSE) for full license terms and conditions.
+
+
+## Security Boundaries and CI Trust Model
+
+Pull-request credential checks run the trusted scanner from the target branch and inspect PR Git blobs without checking out or executing PR code. Main-branch pushes perform a full repository scan using the private baseline key. Local Git hooks are developer guardrails and can be bypassed; protected-branch CI is the centralized enforcement point. See [Security Boundaries and CI Trust Model](SECURITY.md#enforcement-and-coverage-boundaries) for exclusions, trusted CI behavior, and the independent-evaluation requirement.

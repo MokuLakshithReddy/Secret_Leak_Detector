@@ -38,3 +38,12 @@ Secret Leak Detector operates under strict security engineering constraints:
 
 
 6. **Safe Extension Lifecycle & Hook Hygiene:** On extension uninstallation, `vscode:uninstall` cleans up pre-commit hooks marked with `# [SLD_HOOK_MANAGED]` across registered repositories (`~/.sld/installed-hooks.json`), global storage history, and standard local workspace roots. Custom unmanaged user hooks are strictly preserved and restored from backups. Pre-commit hooks strictly fail closed by default if the scanner CLI is missing, blocking unverified commits and providing actionable recovery commands. When opted in via `--allow-self-heal`, `SLD_ALLOW_SELF_HEAL=1`, or git config `secret-leak-detector.allow-self-heal true`, hooks safely self-heal by restoring original user backups or removing stranded hooks.
+
+
+## Enforcement and coverage boundaries
+
+The local pre-commit hook is a developer guardrail and can be bypassed with `git commit --no-verify`, by removing the hook, or by changing `core.hooksPath`. Protected-branch CI is the centralized enforcement point. Pull-request scanning uses a trusted base-branch scanner over Git blobs and does not execute pull-request code. Default directory scans exclude generated `dist/**` and `build/**` trees; use `scan . --scan-build-artifacts` when release artifacts must be included. Binary, unreadable, oversized, unsupported, or LFS content must fail closed or be reported incomplete rather than silently treated as clean.
+
+The trusted PR workflow uses `pull_request_target`, so its code must remain trusted and must never check out, install, or execute code from the PR. The scanner and workflow are built from the target-branch commit. The initial PR that adds the trusted workflow is a bootstrap exception: it cannot run that workflow until the workflow is merged. Require maintainer review for this bootstrap change and configure branch rules to require the Trusted PR Secret Scan check after merge.
+
+The committed evaluation corpus is synthetic and author-labelled. It is useful for reproducibility and regression testing, but it is not independent production-accuracy validation. [Issue #46](https://github.com/MokuLakshithReddy/Secret_Leak_Detector/issues/46) remains open until an independent reviewer completes and signs the protocol. Local scans do not contact providers to prove that a credential is currently active or revoked; rotate any exposed credential.

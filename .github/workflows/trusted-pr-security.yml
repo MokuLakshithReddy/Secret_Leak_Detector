@@ -1,0 +1,84 @@
+name: Trusted PR Security Scan
+on:
+  pull_request_target:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
+permissions:
+  contents: read
+  security-events: write
+concurrency:
+  group: trusted-pr-security-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  trusted-pr-scan:
+    name: Trusted PR Secret Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout trusted base commit only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.base.repo.full_name }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Install trusted dependencies
+        run: npm ci
+      - name: Build trusted scanner
+        run: npm run build
+      - name: Self-test trusted Git-object scanner
+        run: npm run test:changed-objects
+      - name: Fetch PR head as Git objects (never check it out)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/sld-pr/${PR_NUMBER}"
+          ACTUAL_HEAD="$(git rev-parse "refs/remotes/sld-pr/${PR_NUMBER}")"
+          test "$ACTUAL_HEAD" = "$EXPECTED_HEAD" || { echo "::error::Fetched PR head does not match event SHA."; exit 1; }
+      - name: Scan changed PR blobs with trusted scanner
+        id: scan
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SARIF_PATH: ${{ runner.temp }}/trusted-pr.sarif
+          LOG_PATH: ${{ runner.temp }}/trusted-pr-scan.log
+          EXIT_PATH: ${{ runner.temp }}/trusted-pr-exit.txt
+        run: |
+          set +e
+          node scripts/scan-changed-objects.js "$BASE_SHA" "$HEAD_SHA" > "$SARIF_PATH" 2> "$LOG_PATH"
+          SCAN_EXIT=$?
+          set -e
+          SARIF_VALID=false
+          if [ -s "$SARIF_PATH" ] && node -e 'const fs=require("node:fs"); const x=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(x.version!=="2.1.0" || !Array.isArray(x.runs) || x.runs.some(r=>!r.tool?.driver || !Array.isArray(r.results))) process.exit(1);' "$SARIF_PATH"; then SARIF_VALID=true; fi
+          printf '%s\n' "$SCAN_EXIT" > "$EXIT_PATH"
+          printf 'sarif_valid=%s\n' "$SARIF_VALID" >> "$GITHUB_OUTPUT"
+          echo "Trusted PR scan exit: $SCAN_EXIT; valid SARIF: $SARIF_VALID"
+          tail -n 40 "$LOG_PATH" || true
+          exit 0
+      - name: Upload trusted PR SARIF
+        if: always() && steps.scan.outputs.sarif_valid == 'true'
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: ${{ runner.temp }}/trusted-pr.sarif
+          category: secret-leak-detector-trusted-pr
+      - name: Enforce trusted PR security gate
+        if: always()
+        env:
+          EXIT_PATH: ${{ runner.temp }}/trusted-pr-exit.txt
+          SARIF_VALID: ${{ steps.scan.outputs.sarif_valid }}
+        run: |
+          set -euo pipefail
+          test -s "$EXIT_PATH" || { echo "::error::Trusted scan did not produce an exit code."; exit 1; }
+          SCAN_EXIT="$(cat "$EXIT_PATH")"
+          if [ "$SCAN_EXIT" -ne 0 ] || [ "$SARIF_VALID" != "true" ]; then
+            echo "::error::Trusted PR scan failed (exit=$SCAN_EXIT, valid SARIF=$SARIF_VALID)."
+            exit 1
+          fi
+          echo "Trusted PR security gate passed."
