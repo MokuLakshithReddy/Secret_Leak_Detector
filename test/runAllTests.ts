@@ -11,7 +11,7 @@ import { DETECTOR_RULES } from '../src/core/detectors/rules';
 import { calculateRiskAssessment } from '../src/core/risk/riskEngine';
 import { GitTimelineEngine } from '../src/core/history/gitTimeline';
 import { GitService } from '../src/git/gitService';
-import { applyControlledRemediation, resolveUniqueEnvVarName, escapeEnvValue, enforceEnvFilePermissions, getCurrentSecurityPrincipal, isPrincipalAuthorized, supportsDotEnvMigration, replaceFindingSource } from '../src/core/remediation/remediationEngine';
+import { applyControlledRemediation, resolveUniqueEnvVarName, escapeEnvValue, enforceEnvFilePermissions, getCurrentSecurityPrincipal, isPrincipalAuthorized, supportsDotEnvMigration, replaceFindingSource, atomicWriteWorkspaceFile } from '../src/core/remediation/remediationEngine';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as cp from 'child_process';
@@ -885,59 +885,26 @@ const splitKey = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz";
     const isEnvPath = (target: string) => path.basename(target) === '.env';
     const isConfigPath = (target: string) => path.basename(target) === 'config.ts';
 
-    if (failOps.has('write-env') || failOps.has('write-config')) {
-      const realWrite = fs.writeFileSync.bind(fs);
-      const realAppend = fs.appendFileSync.bind(fs);
-      let currentWrite = realWrite;
-      let currentAppend = realAppend;
-
-      if (failOps.has('write-env')) {
-        currentWrite = (...args: any[]) => {
-          if (isEnvPath(String(args[0]))) {
-            const e: any = new Error('EPERM: operation not permitted, open .env');
-            e.code = 'EPERM';
-            throw e;
-          }
-          return realWrite(...args);
-        };
-        currentAppend = (...args: any[]) => {
-          if (isEnvPath(String(args[0]))) {
-            const e: any = new Error('EPERM: operation not permitted, open .env');
-            e.code = 'EPERM';
-            throw e;
-          }
-          return realAppend(...args);
-        };
-      }
-      if (failOps.has('write-config')) {
-        const prevWrite = currentWrite;
-        const prevAppend = currentAppend;
-        currentWrite = (...args: any[]) => {
-          if (isConfigPath(String(args[0]))) {
-            const e: any = new Error('EPERM: operation not permitted, open config.ts');
-            e.code = 'EPERM';
-            throw e;
-          }
-          return prevWrite(...args);
-        };
-        currentAppend = (...args: any[]) => {
-          if (isConfigPath(String(args[0]))) {
-            const e: any = new Error('EPERM: operation not permitted, open config.ts');
-            e.code = 'EPERM';
-            throw e;
-          }
-          return prevAppend(...args);
-        };
-      }
-      mock.writeFileSync = currentWrite;
-      mock.appendFileSync = currentAppend;
-    }
-
-    if (failOps.has('rename')) {
+    if (failOps.has('write-env') || failOps.has('write-config') || failOps.has('rename')) {
+      const realRename = fs.renameSync.bind(fs);
       mock.renameSync = (...args: any[]) => {
-        const e: any = new Error('EPERM: operation not permitted, rename');
-        e.code = 'EPERM';
-        throw e;
+        const destination = String(args[1]);
+        if (failOps.has('write-env') && isEnvPath(destination)) {
+          const e: any = new Error('EPERM: operation not permitted, replace .env');
+          e.code = 'EPERM';
+          throw e;
+        }
+        if (failOps.has('write-config') && isConfigPath(destination)) {
+          const e: any = new Error('EPERM: operation not permitted, replace config.ts');
+          e.code = 'EPERM';
+          throw e;
+        }
+        if (failOps.has('rename')) {
+          const e: any = new Error('EPERM: operation not permitted, rename');
+          e.code = 'EPERM';
+          throw e;
+        }
+        return realRename(...args);
       };
     }
     if (failOps.has('unlink-env')) {
@@ -953,6 +920,41 @@ const splitKey = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz";
     }
     return mock as typeof fs;
   };
+
+  // 19. Atomic workspace-write safety.
+  console.log('\n--- 19. Atomic Workspace Write Safety ---');
+  {
+    const atomicRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sld-atomic-write-'));
+    const sourcePath = path.join(atomicRoot, 'config.ts');
+    fs.writeFileSync(sourcePath, 'original content\n', 'utf8');
+    if (process.platform !== 'win32') fs.chmodSync(sourcePath, 0o640);
+    atomicWriteWorkspaceFile(sourcePath, 'replacement content\n', atomicRoot);
+    assert(fs.readFileSync(sourcePath, 'utf8') === 'replacement content\n', 'Atomic writer replaces file content completely');
+    if (process.platform !== 'win32') {
+      assert((fs.statSync(sourcePath).mode & 0o777) === 0o640, 'Atomic writer preserves original POSIX mode');
+    }
+
+    if (process.platform !== 'win32') {
+      const outside = path.join(os.tmpdir(), 'sld-atomic-outside-' + process.pid + '-' + Date.now());
+      const outsideDir = path.join(os.tmpdir(), 'sld-atomic-dir-' + process.pid + '-' + Date.now());
+      fs.writeFileSync(outside, 'outside-original\n', 'utf8');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      const linkPath = path.join(atomicRoot, 'linked-file');
+      const linkedDir = path.join(atomicRoot, 'linked-dir');
+      fs.symlinkSync(outside, linkPath);
+      fs.symlinkSync(outsideDir, linkedDir);
+      let fileLinkRejected = false;
+      try { atomicWriteWorkspaceFile(linkPath, 'must not escape\n', atomicRoot); } catch { fileLinkRejected = true; }
+      assert(fileLinkRejected, 'Atomic writer rejects a symlink destination');
+      let parentLinkRejected = false;
+      try { atomicWriteWorkspaceFile(path.join(linkedDir, 'outside.txt'), 'must not escape\n', atomicRoot); } catch { parentLinkRejected = true; }
+      assert(parentLinkRejected, 'Atomic writer rejects a symlinked parent directory');
+      assert(fs.readFileSync(outside, 'utf8') === 'outside-original\n', 'Symlink rejection leaves external files untouched');
+      fs.rmSync(outside, { force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+    fs.rmSync(atomicRoot, { recursive: true, force: true });
+  }
 
   try {
     // 19a. Write failure (config.ts write fails) -> remediation fails, rollback runs, original preserved.

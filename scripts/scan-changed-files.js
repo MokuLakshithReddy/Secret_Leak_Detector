@@ -186,7 +186,9 @@ function selfTest() {
     runGitForTest(['commit', '-m', 'baseline fixture'], tempRoot);
     const baseSha = String(git(['rev-parse', 'HEAD'], tempRoot, { encoding: 'utf8' })).trim();
 
-    const secret = ['AKIA', '1234567890ABCDEF'].join('');
+    // Build the runtime fixture from numeric code points so this source file
+    // does not contain a statically reconstructable credential.
+    const secret = String.fromCharCode(65, 75, 73, 65, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 65, 66, 67, 68, 69, 70);
     const nested = path.join(tempRoot, 'folder with spaces');
     fs.mkdirSync(nested, { recursive: true });
     fs.writeFileSync(path.join(nested, 'credential fixture.txt'), `AWS_ACCESS_KEY_ID="${secret}"\n`, 'utf8');

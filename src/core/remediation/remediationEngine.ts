@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as cp from 'child_process';
 import * as path from 'path';
 import * as os from 'os';
+import * as crypto from 'crypto';
 import { RuleDefinition, RemediationPlan, SecretFinding } from '../types';
 import { redactSecret } from '../redactor/redactor';
 
@@ -163,28 +164,145 @@ export interface ApplyRemediationResult {
   warning?: string;
 }
 
-/**
- * Reject workspace files that redirect writes through symlinks, hard links, or
- * paths outside the selected workspace. Remediation must never write secrets
- * to an arbitrary filesystem target.
- */
-function assertSafeWorkspaceFile(
-  filePath: string,
-  workspaceRoot: string,
-  purpose: string,
-  fsModule: typeof fs
-): void {
-  const stat = fsModule.lstatSync(filePath);
+function resolveSafeWorkspacePath(
+  filePath: string, workspaceRoot: string, purpose: string, fsModule: typeof fs, allowMissing = false
+): string {
+  const rootReal = fsModule.realpathSync(workspaceRoot);
+  const rootAbsolute = path.resolve(workspaceRoot);
+  const relative = path.relative(rootAbsolute, path.resolve(filePath));
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    throw new Error('Refusing to modify ' + purpose + ': path is outside the workspace.');
+  }
+  const parts = relative.split(path.sep);
+  const fileName = parts.pop();
+  if (!fileName || fileName === '.' || fileName === '..') throw new Error('Invalid workspace destination path.');
+  let parentReal = rootReal;
+  for (const part of parts) {
+    parentReal = path.join(parentReal, part);
+    const parentStat = fsModule.lstatSync(parentReal);
+    if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+      throw new Error('Refusing to modify ' + purpose + ': parent path contains a symlink or non-directory.');
+    }
+    const resolvedParent = fsModule.realpathSync(parentReal);
+    const parentRelative = path.relative(rootReal, resolvedParent);
+    if (parentRelative === '..' || parentRelative.startsWith('..' + path.sep) || path.isAbsolute(parentRelative)) {
+      throw new Error('Refusing to modify ' + purpose + ': parent directory resolves outside the workspace.');
+    }
+    parentReal = resolvedParent;
+  }
+  const canonicalPath = path.join(parentReal, fileName);
+  let stat: fs.Stats;
+  try { stat = fsModule.lstatSync(canonicalPath); }
+  catch (err: any) {
+    if (allowMissing && err?.code === 'ENOENT') return canonicalPath;
+    throw err;
+  }
   if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) {
     throw new Error('Refusing to modify ' + purpose + ': expected a regular, non-symlink file with a single hard link.');
   }
-  const rootReal = fsModule.realpathSync(workspaceRoot);
-  const fileReal = fsModule.realpathSync(filePath);
-  const relative = path.relative(rootReal, fileReal);
-  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+  const fileReal = fsModule.realpathSync(canonicalPath);
+  const fileRelative = path.relative(rootReal, fileReal);
+  if (fileRelative === '..' || fileRelative.startsWith('..' + path.sep) || path.isAbsolute(fileRelative)) {
     throw new Error('Refusing to modify ' + purpose + ': resolved path is outside the workspace.');
   }
+  return canonicalPath;
 }
+
+function assertSafeWorkspaceFile(filePath: string, workspaceRoot: string, purpose: string, fsModule: typeof fs): void {
+  resolveSafeWorkspacePath(filePath, workspaceRoot, purpose, fsModule, false);
+}
+
+export interface AtomicWorkspaceWriteOptions {
+  mode?: number;
+  protectAsSecret?: boolean;
+  fsModule?: typeof fs;
+  targetPlatform?: string;
+  cpModule?: typeof cp;
+}
+
+/**
+ * Atomic same-directory replacement with a randomized exclusive temp file.
+ * Secret-file ACLs are applied to the temp file before credential bytes are written.
+ */
+export function atomicWriteWorkspaceFile(
+  filePath: string, content: string, workspaceRoot: string, options: AtomicWorkspaceWriteOptions = {}
+): { enforced: boolean; details?: string; isUnsupportedFs?: boolean } {
+  const fsModule = options.fsModule || fs;
+  const targetPlatform = options.targetPlatform || process.platform;
+  const cpModule = options.cpModule || cp;
+  const targetPath = resolveSafeWorkspacePath(filePath, workspaceRoot, 'file destination', fsModule, true);
+  let originalStat: fs.Stats | undefined;
+  try {
+    originalStat = fsModule.lstatSync(targetPath);
+    if (originalStat.isSymbolicLink() || !originalStat.isFile() || originalStat.nlink > 1) {
+      throw new Error('Refusing atomic write: destination must be a regular file with a single hard link.');
+    }
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  const mode = options.mode !== undefined ? options.mode : (originalStat ? originalStat.mode & 0o777 : 0o666);
+  const directory = path.dirname(targetPath);
+  const temporaryPath = path.join(directory, '.' + path.basename(targetPath) + '.sld-' + crypto.randomBytes(16).toString('hex') + '.tmp');
+  const noFollow = targetPlatform === 'win32' ? 0 : ((fsModule.constants as any).O_NOFOLLOW || 0);
+  const flags = fsModule.constants.O_WRONLY | fsModule.constants.O_CREAT | fsModule.constants.O_EXCL | noFollow;
+  let fd: number | null = null;
+  let secretProtection: { enforced: boolean; details?: string; isUnsupportedFs?: boolean } | undefined;
+  try {
+    fd = fsModule.openSync(temporaryPath, flags, mode);
+    const openedStat = fsModule.fstatSync(fd);
+    if (!openedStat.isFile() || openedStat.nlink > 1) throw new Error('Temporary file is not a regular single-link file.');
+    if (options.protectAsSecret) {
+      secretProtection = enforceEnvFilePermissions(temporaryPath, fsModule, targetPlatform, cpModule);
+      if (!secretProtection.enforced) throw new Error('Could not enforce private file permissions. No credential was written.');
+    }
+    fsModule.writeFileSync(fd, content, 'utf8');
+    fsModule.fsyncSync(fd);
+    fsModule.closeSync(fd);
+    fd = null;
+
+    resolveSafeWorkspacePath(temporaryPath, workspaceRoot, 'temporary file', fsModule, false);
+    const currentTarget = resolveSafeWorkspacePath(targetPath, workspaceRoot, 'file destination', fsModule, true);
+    let currentStat: fs.Stats | undefined;
+    try { currentStat = fsModule.lstatSync(currentTarget); }
+    catch (err: any) { if (err?.code !== 'ENOENT') throw err; }
+    if (Boolean(originalStat) !== Boolean(currentStat)) {
+      throw new Error('Refusing atomic write: destination appeared or disappeared during replacement.');
+    }
+    if (originalStat && currentStat && (
+      originalStat.dev !== currentStat.dev || originalStat.ino !== currentStat.ino ||
+      originalStat.size !== currentStat.size || originalStat.mtimeMs !== currentStat.mtimeMs ||
+      originalStat.ctimeMs !== currentStat.ctimeMs
+    )) {
+      throw new Error('Refusing atomic write: destination changed during replacement; rescan and retry.');
+    }
+
+    fsModule.renameSync(temporaryPath, targetPath);
+    const writtenStat = fsModule.lstatSync(targetPath);
+    if (writtenStat.isSymbolicLink() || !writtenStat.isFile() || writtenStat.nlink > 1) {
+      throw new Error('Atomic write postcondition failed: destination is not a regular single-link file.');
+    }
+    const rootReal = fsModule.realpathSync(workspaceRoot);
+    const writtenReal = fsModule.realpathSync(targetPath);
+    const writtenRelative = path.relative(rootReal, writtenReal);
+    if (writtenRelative === '..' || writtenRelative.startsWith('..' + path.sep) || path.isAbsolute(writtenRelative)) {
+      throw new Error('Atomic write postcondition failed: destination resolves outside the workspace.');
+    }
+    if (options.protectAsSecret) {
+      secretProtection = enforceEnvFilePermissions(targetPath, fsModule, targetPlatform, cpModule);
+      if (!secretProtection.enforced) throw new Error('Private file permissions were not retained after atomic replacement.');
+    }
+    try {
+      const dirFd = fsModule.openSync(directory, fsModule.constants.O_RDONLY);
+      try { fsModule.fsyncSync(dirFd); } finally { fsModule.closeSync(dirFd); }
+    } catch { /* best effort */ }
+    return secretProtection || { enforced: true, details: 'Atomic file replacement completed.' };
+  } catch (err: any) {
+    if (fd !== null) { try { fsModule.closeSync(fd); } catch { /* best effort */ } }
+    try { if (fsModule.existsSync(temporaryPath)) fsModule.unlinkSync(temporaryPath); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
 
 
 /**
@@ -235,50 +353,38 @@ export function resolveUniqueEnvVarName(
 
 /**
  * Safely updates .gitignore to ensure .env is strictly protected.
+ * The update is atomic and refuses symlinked parent paths.
  */
-export function ensureGitignoreProtectsEnv(workspaceRoot: string): void {
+export function ensureGitignoreProtectsEnv(workspaceRoot: string, fsModule: typeof fs = fs): void {
   const gitignorePath = path.join(workspaceRoot, '.gitignore');
-  if (fs.existsSync(gitignorePath)) {
-    const content = fs.readFileSync(gitignorePath, 'utf8');
-    const lines = content.split(/\r?\n/);
-    const hasExactEnv = lines.some((line) => /^\s*\.env(?:\s|$)/.test(line));
-    if (!hasExactEnv) {
-      const prefix = content.endsWith('\n') || content.length === 0 ? '' : '\n';
-      fs.appendFileSync(gitignorePath, `${prefix}# Credentials\n.env\n.env.*.local\n`, 'utf8');
-    }
-  } else {
-    fs.writeFileSync(gitignorePath, '# Credentials\n.env\n.env.*.local\n', 'utf8');
+  const safePath = resolveSafeWorkspacePath(gitignorePath, workspaceRoot, '.gitignore file', fsModule, true);
+  const exists = fsModule.existsSync(safePath);
+  const content = exists ? fsModule.readFileSync(safePath, 'utf8') : '';
+  const lines = content.split(/\r?\n/);
+  const hasExactEnv = lines.some((line) => /^\s*\.env(?:\s|$)/.test(line));
+  if (!hasExactEnv) {
+    const prefix = content.endsWith('\n') || content.length === 0 ? '' : '\n';
+    atomicWriteWorkspaceFile(safePath, content + prefix + '# Credentials\n.env\n.env.*.local\n', workspaceRoot, { fsModule });
   }
 
-  // Check git tracking and ignore status
   try {
     const { execFileSync } = require('child_process');
     try {
       execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: workspaceRoot, stdio: 'ignore' });
-    } catch {
-      // In a non-git directory, skip Git repository index and ignore validation cleanly
-      return;
-    }
-
+    } catch { return; }
     try {
       execFileSync('git', ['ls-files', '--error-unmatch', '.env'], { cwd: workspaceRoot, stdio: 'ignore' });
       throw new Error('.env is already tracked in Git index. Run "git rm --cached .env" to untrack it before storing secrets.');
     } catch (lsErr: any) {
-      if (lsErr.message && lsErr.message.includes('already tracked in Git index')) {
-        throw lsErr;
-      }
+      if (lsErr.message && lsErr.message.includes('already tracked in Git index')) throw lsErr;
     }
-
     try {
       execFileSync('git', ['check-ignore', '-q', '.env'], { cwd: workspaceRoot, stdio: 'ignore' });
     } catch {
-      // If check-ignore returned non-zero, .env is not ignored
       throw new Error('.env is not ignored by Git according to git check-ignore.');
     }
   } catch (err: any) {
-    if (err.message && (err.message.includes('already tracked') || err.message.includes('not ignored by Git'))) {
-      throw err;
-    }
+    if (err.message && (err.message.includes('already tracked') || err.message.includes('not ignored by Git'))) throw err;
   }
 }
 
@@ -591,6 +697,10 @@ export function applyControlledRemediation(
   cpModule: typeof cp = cp
 ): ApplyRemediationResult {
   const targetFile = finding.fullPath;
+  let safeTargetFile = targetFile;
+  let safeEnvPath = path.join(workspaceRoot, '.env');
+  let safeGitignorePath = path.join(workspaceRoot, '.gitignore');
+  let safeEnvExamplePath = path.join(workspaceRoot, '.env.example');
   let originalFileContent: string | null = null;
   let originalEnvContent: string | null = null;
   let originalGitignoreContent: string | null = null;
@@ -612,9 +722,9 @@ export function applyControlledRemediation(
       };
     }
 
-    assertSafeWorkspaceFile(targetFile, workspaceRoot, 'source file', fsModule);
-    originalFileContent = fsModule.readFileSync(targetFile, 'utf8');
-    if (!supportsDotEnvMigration(originalFileContent, targetFile)) {
+    safeTargetFile = resolveSafeWorkspacePath(targetFile, workspaceRoot, 'source file', fsModule, false);
+    originalFileContent = fsModule.readFileSync(safeTargetFile, 'utf8');
+    if (!supportsDotEnvMigration(originalFileContent, safeTargetFile)) {
       return {
         success: false,
         message: 'Automatic .env migration is unavailable: no supported .env runtime loader was detected in this file. Configure the environment loader first, then retry.',
@@ -634,70 +744,77 @@ export function applyControlledRemediation(
 
     // 1. Read existing .env if present and determine unique variable name
     let envContent = '';
-    if (fsModule.existsSync(envPath)) {
-      assertSafeWorkspaceFile(envPath, workspaceRoot, '.env file', fsModule);
-      originalEnvContent = fsModule.readFileSync(envPath, 'utf8');
+    safeEnvPath = resolveSafeWorkspacePath(envPath, workspaceRoot, '.env file', fsModule, true);
+    if (fsModule.existsSync(safeEnvPath)) {
+      safeEnvPath = resolveSafeWorkspacePath(envPath, workspaceRoot, '.env file', fsModule, false);
+      originalEnvContent = fsModule.readFileSync(safeEnvPath, 'utf8');
       envContent = originalEnvContent;
     } else {
-      // wx is exclusive: if another process creates a file or symlink after the
-      // existence check, this write fails instead of following or truncating it.
-      fsModule.writeFileSync(envPath, '', { flag: 'wx', mode: 0o600, encoding: 'utf8' });
+      atomicWriteWorkspaceFile(safeEnvPath, '', workspaceRoot, {
+        fsModule, targetPlatform, cpModule, mode: 0o600, protectAsSecret: true,
+      });
       envWasNewlyCreated = true;
     }
-    // Revalidate after creation as well, before chmod/ACL operations or secret writes.
-    assertSafeWorkspaceFile(envPath, workspaceRoot, '.env file', fsModule);
+    safeEnvPath = resolveSafeWorkspacePath(envPath, workspaceRoot, '.env file', fsModule, false);
 
-    // Snapshot .gitignore state before mutation
-    if (fsModule.existsSync(gitignorePath)) {
-      assertSafeWorkspaceFile(gitignorePath, workspaceRoot, '.gitignore file', fsModule);
-      originalGitignoreContent = fsModule.readFileSync(gitignorePath, 'utf8');
+    safeGitignorePath = resolveSafeWorkspacePath(gitignorePath, workspaceRoot, '.gitignore file', fsModule, true);
+    if (fsModule.existsSync(safeGitignorePath)) {
+      safeGitignorePath = resolveSafeWorkspacePath(gitignorePath, workspaceRoot, '.gitignore file', fsModule, false);
+      originalGitignoreContent = fsModule.readFileSync(safeGitignorePath, 'utf8');
     } else {
       gitignoreWasNewlyCreated = true;
     }
 
     const suggestedName = finding.remediation?.envVarName || 'API_KEY';
     const { varName, isReused } = resolveUniqueEnvVarName(envContent, suggestedName, finding.rawSecret);
-    const replacementCode = getLanguageReplacement(targetFile, varName);
+    const replacementCode = getLanguageReplacement(safeTargetFile, varName);
     // Validate the exact source span before mutating .env or any configuration file.
     const newContent = replaceFindingSource(originalFileContent, finding, replacementCode);
     const escapedValue = escapeEnvValue(finding.rawSecret);
     const envLine = `${varName}="${escapedValue}"\n`;
 
-    // 2. Ensure .gitignore protects .env BEFORE writing credentials to disk
-    ensureGitignoreProtectsEnv(workspaceRoot);
+    // 2. Ensure .gitignore protects .env BEFORE writing credentials to disk.
+    ensureGitignoreProtectsEnv(workspaceRoot, fsModule);
 
-    // 3. Enforce owner-only protection BEFORE writing credential material.
-    const envProtection = enforceEnvFilePermissions(envPath, fsModule, targetPlatform, cpModule);
-    if (!envProtection.enforced) {
-      throw new Error(`Could not enforce private .env permissions (${envProtection.details || 'unsupported filesystem'}). No credential was written.`);
-    }
+    // 3. Atomically replace .env. The temp file is ACL-hardened before secrets are written.
+    let envProtection: { enforced: boolean; details?: string; isUnsupportedFs?: boolean };
     if (!isReused) {
       const prefix = envContent.endsWith('\n') || envContent.length === 0 ? '' : '\n';
-      fsModule.appendFileSync(envPath, `${prefix}${envLine}`, 'utf8');
+      envProtection = atomicWriteWorkspaceFile(
+        safeEnvPath, envContent + prefix + envLine, workspaceRoot,
+        { fsModule, targetPlatform, cpModule, mode: 0o600, protectAsSecret: true }
+      );
+    } else {
+      envProtection = enforceEnvFilePermissions(safeEnvPath, fsModule, targetPlatform, cpModule);
+      if (!envProtection.enforced) {
+        throw new Error(`Could not enforce private .env permissions (${envProtection.details || 'unsupported filesystem'}).`);
+      }
     }
     const degradedSecurity = false;
     const warning: string | undefined = undefined;
     const message = `Successfully migrated ${finding.type} to .env (${varName}) and replaced in ${finding.file}.`;
 
     // 4. Update .env.example
-    const envExamplePath = path.join(workspaceRoot, '.env.example');
     const exampleLine = `${varName}=your_${varName.toLowerCase()}_here\n`;
-    const envExampleExists = fsModule.existsSync(envExamplePath);
+    safeEnvExamplePath = resolveSafeWorkspacePath(envExamplePath, workspaceRoot, '.env.example file', fsModule, true);
+    const envExampleExists = fsModule.existsSync(safeEnvExamplePath);
+    let envExampleContent = '';
     if (!envExampleExists) {
       envExampleWasNewlyCreated = true;
     } else {
-      assertSafeWorkspaceFile(envExamplePath, workspaceRoot, '.env.example file', fsModule);
-      originalEnvExampleContent = fsModule.readFileSync(envExamplePath, 'utf8');
+      safeEnvExamplePath = resolveSafeWorkspacePath(envExamplePath, workspaceRoot, '.env.example file', fsModule, false);
+      originalEnvExampleContent = fsModule.readFileSync(safeEnvExamplePath, 'utf8');
+      envExampleContent = originalEnvExampleContent;
     }
-    if (!envExampleExists || !fsModule.readFileSync(envExamplePath, 'utf8').includes(varName)) {
-      const exContent = envExampleExists ? fsModule.readFileSync(envExamplePath, 'utf8') : '';
-      const exPrefix = exContent.endsWith('\n') || exContent.length === 0 ? '' : '\n';
-      fsModule.appendFileSync(envExamplePath, `${exPrefix}${exampleLine}`, 'utf8');
+    if (!envExampleExists || !envExampleContent.includes(varName)) {
+      const exPrefix = envExampleContent.endsWith('\n') || envExampleContent.length === 0 ? '' : '\n';
+      atomicWriteWorkspaceFile(safeEnvExamplePath, envExampleContent + exPrefix + exampleLine, workspaceRoot, {
+        fsModule, targetPlatform, cpModule,
+      });
     }
 
-    // 5. Write the prevalidated source replacement atomically as part of the rollback transaction.
-
-    fsModule.writeFileSync(targetFile, newContent, 'utf8');
+    // 5. Replace the source through the same atomic, path-validated writer.
+    atomicWriteWorkspaceFile(safeTargetFile, newContent, workspaceRoot, { fsModule, targetPlatform, cpModule });
 
     return {
       success: true,
@@ -712,18 +829,20 @@ export function applyControlledRemediation(
     // Transactional Rollback: restore all mutated files to their pre-call state.
     const rollbackFailures: string[] = [];
 
-    // Helper: atomic write-via-temp-file to avoid leaving a partially-written file
-    const atomicWrite = (filePath: string, content: string): void => {
-      const tmp = `${filePath}.sld-tmp-${Date.now()}`;
-      fsModule.writeFileSync(tmp, content, 'utf8');
-      fsModule.renameSync(tmp, filePath);
+    // Rollback uses the same randomized exclusive temp file and path validation.
+    const atomicWrite = (filePath: string, content: string, protectAsSecret = false): void => {
+      atomicWriteWorkspaceFile(filePath, content, workspaceRoot, {
+        fsModule, targetPlatform, cpModule,
+        mode: protectAsSecret ? 0o600 : undefined,
+        protectAsSecret,
+      });
     };
 
     // Source file
     if (originalFileContent !== null) {
       try {
-        atomicWrite(targetFile, originalFileContent);
-        const restored = fsModule.readFileSync(targetFile, 'utf8');
+        atomicWrite(safeTargetFile, originalFileContent);
+        const restored = fsModule.readFileSync(safeTargetFile, 'utf8');
         if (restored !== originalFileContent) {
           rollbackFailures.push(`source file restored with mismatched content (${targetFile})`);
         }
@@ -735,14 +854,15 @@ export function applyControlledRemediation(
     // .env: delete if newly created, restore if pre-existing
     if (envWasNewlyCreated && fsModule.existsSync(envPath)) {
       try {
-        fsModule.unlinkSync(envPath);
-        if (fsModule.existsSync(envPath)) rollbackFailures.push(`.env delete did not take effect`);
+        const safeCreatedEnv = resolveSafeWorkspacePath(envPath, workspaceRoot, '.env rollback target', fsModule, false);
+        fsModule.unlinkSync(safeCreatedEnv);
+        if (fsModule.existsSync(safeCreatedEnv)) rollbackFailures.push(`.env delete did not take effect`);
       } catch (rbErr: any) {
         rollbackFailures.push(`.env delete failed: ${rbErr.message}`);
       }
     } else if (originalEnvContent !== null && fsModule.existsSync(envPath)) {
       try {
-        atomicWrite(envPath, originalEnvContent);
+        atomicWrite(safeEnvPath, originalEnvContent, true);
       } catch (rbErr: any) {
         rollbackFailures.push(`.env restore failed: ${rbErr.message}`);
       }
@@ -751,14 +871,15 @@ export function applyControlledRemediation(
     // .gitignore: delete if newly created, restore if pre-existing
     if (gitignoreWasNewlyCreated && fsModule.existsSync(gitignorePath)) {
       try {
-        fsModule.unlinkSync(gitignorePath);
-        if (fsModule.existsSync(gitignorePath)) rollbackFailures.push(`.gitignore delete did not take effect`);
+        const safeCreatedGitignore = resolveSafeWorkspacePath(gitignorePath, workspaceRoot, '.gitignore rollback target', fsModule, false);
+        fsModule.unlinkSync(safeCreatedGitignore);
+        if (fsModule.existsSync(safeCreatedGitignore)) rollbackFailures.push(`.gitignore delete did not take effect`);
       } catch (rbErr: any) {
         rollbackFailures.push(`.gitignore delete failed: ${rbErr.message}`);
       }
     } else if (originalGitignoreContent !== null && fsModule.existsSync(gitignorePath)) {
       try {
-        atomicWrite(gitignorePath, originalGitignoreContent);
+        atomicWrite(safeGitignorePath, originalGitignoreContent);
       } catch (rbErr: any) {
         rollbackFailures.push(`.gitignore restore failed: ${rbErr.message}`);
       }
@@ -768,14 +889,15 @@ export function applyControlledRemediation(
     const envExamplePath = path.join(workspaceRoot, '.env.example');
     if (envExampleWasNewlyCreated && fsModule.existsSync(envExamplePath)) {
       try {
-        fsModule.unlinkSync(envExamplePath);
-        if (fsModule.existsSync(envExamplePath)) rollbackFailures.push(`.env.example delete did not take effect`);
+        const safeCreatedExample = resolveSafeWorkspacePath(envExamplePath, workspaceRoot, '.env.example rollback target', fsModule, false);
+        fsModule.unlinkSync(safeCreatedExample);
+        if (fsModule.existsSync(safeCreatedExample)) rollbackFailures.push(`.env.example delete did not take effect`);
       } catch (rbErr: any) {
         rollbackFailures.push(`.env.example delete failed: ${rbErr.message}`);
       }
     } else if (originalEnvExampleContent !== null && fsModule.existsSync(envExamplePath)) {
       try {
-        atomicWrite(envExamplePath, originalEnvExampleContent);
+        atomicWrite(safeEnvExamplePath, originalEnvExampleContent);
       } catch (rbErr: any) {
         rollbackFailures.push(`.env.example restore failed: ${rbErr.message}`);
       }
