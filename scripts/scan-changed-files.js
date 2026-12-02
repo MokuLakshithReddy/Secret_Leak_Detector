@@ -7,6 +7,7 @@
  * any private fingerprint-key override from the scanner child environment.
  */
 const cp = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -186,9 +187,9 @@ function selfTest() {
     runGitForTest(['commit', '-m', 'baseline fixture'], tempRoot);
     const baseSha = String(git(['rev-parse', 'HEAD'], tempRoot, { encoding: 'utf8' })).trim();
 
-    // Build the runtime fixture from numeric code points so this source file
-    // does not contain a statically reconstructable credential.
-    const secret = String.fromCharCode(65, 75, 73, 65, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 65, 66, 67, 68, 69, 70);
+    // Construct a valid-shaped synthetic credential at runtime so the test
+    // source itself does not contain a statically detectable credential.
+    const secret = 'AKIA' + crypto.randomBytes(12).toString('hex').toUpperCase().slice(0, 16);
     const nested = path.join(tempRoot, 'folder with spaces');
     fs.mkdirSync(nested, { recursive: true });
     fs.writeFileSync(path.join(nested, 'credential fixture.txt'), `AWS_ACCESS_KEY_ID="${secret}"\n`, 'utf8');

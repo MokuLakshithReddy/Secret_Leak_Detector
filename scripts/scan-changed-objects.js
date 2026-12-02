@@ -5,6 +5,7 @@
 // Call the scanner core directly so no default directory/file ignore globs can hide
 // secrets in changed lockfiles, generated artifacts, or build output.
 const cp = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -171,9 +172,9 @@ function selfTest() {
     git(['commit', '-m', 'baseline'], root);
     const baseSha = resolveCommit('HEAD', root);
 
-    const synthetic = String.fromCharCode(
-      65, 75, 73, 65, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 65, 66, 67, 68, 69, 70
-    );
+    // Construct a provider-shaped synthetic key at runtime; never embed a
+    // statically detectable credential in the scanner's own source.
+    const synthetic = 'AKIA' + crypto.randomBytes(12).toString('hex').toUpperCase().slice(0, 16);
     const fixtures = [
       ['folder with spaces/credential.fixture.ts', 'const AWS_ACCESS_KEY_ID = "' + synthetic + '";\n'],
       ['dist/generated-credential.js', 'const AWS_ACCESS_KEY_ID = "' + synthetic + '";\n'],
