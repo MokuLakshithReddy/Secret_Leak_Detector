@@ -1,0 +1,11 @@
+# Trusted workflows and enforcement logic require maintainer review.
+/.github/CODEOWNERS @MokuLakshithReddy
+/.github/workflows/** @MokuLakshithReddy
+
+# The scanner, detector rules, ignore policy, and remediation are security-critical.
+/scripts/scan-changed-objects.js @MokuLakshithReddy
+/src/cli/index.ts @MokuLakshithReddy
+/src/core/scanner/** @MokuLakshithReddy
+/src/core/detectors/** @MokuLakshithReddy
+/src/core/ignore/** @MokuLakshithReddy
+/src/core/remediation/remediationEngine.ts @MokuLakshithReddy

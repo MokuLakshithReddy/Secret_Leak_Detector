@@ -74,6 +74,8 @@ npx secret-leak-detector hook install
 > - **Accurate Staged Diff Mapping:** Staged diffs are inspected by hunk headers and mapped against the full staged blob, eliminating line offset drift.
 > - **Hook Safety:** Pre-commit hooks back up existing hooks to `.git/hooks/pre-commit.sld-backup` and chain execution.
 > - **Safe Remediation:** Environment variable extractions check duplicate keys, escape quotes/newlines, and support rollback.
+>
+> **Enforcement boundary:** The local Git hook is a developer guardrail, not a tamper-proof control. It can be bypassed with `git commit --no-verify`, by removing the hook, or by changing `core.hooksPath`. Use the trusted pull-request scan and require its status check through protected-branch rules for centralized enforcement.
 
 ---
 
@@ -322,7 +324,7 @@ Existing metadata-free v1 baselines remain readable only through a legacy compat
 ## 🛡️ Threat Model
 
 Secret Leak Detector is engineered against 6 primary security threats:
-- **T1: Accidental Working-Tree Commit:** Blocked via real-time editor underlines and pre-commit hook diff interception.
+- **T1: Accidental Working-Tree Commit:** Reduced through real-time editor diagnostics and the local pre-commit guardrail; centralized enforcement belongs in the required protected-branch CI scan because local hooks can be bypassed.
 - **T2: Zombie Git History Exposure:** Captured via `history` commit log scanner, `timeline`, and `graph` DAG analysis.
 - **T3: False Positive Alert Fatigue:** Mitigated via Shannon entropy thresholds and placeholder suppression.
 - **T4: Adversarial Obfuscation Evasion:** Neutralized via string de-concatenation, comment stripping, and real compiler AST analysis.
@@ -379,3 +381,8 @@ npm run build
 ## 📄 License
 
 Proprietary License. All rights reserved © 2026 Moku Lakshith Reddy. See [LICENSE](LICENSE) for full license terms and conditions.
+
+
+## Security Boundaries and CI Trust Model
+
+Pull-request credential checks run the trusted scanner from the target branch and inspect PR Git blobs without checking out or executing PR code. Main-branch pushes perform a full repository scan using the private baseline key. Local Git hooks are developer guardrails and can be bypassed; protected-branch CI is the centralized enforcement point. See [Security Boundaries and CI Trust Model](SECURITY.md#enforcement-and-coverage-boundaries) for exclusions, trusted CI behavior, and the independent-evaluation requirement.

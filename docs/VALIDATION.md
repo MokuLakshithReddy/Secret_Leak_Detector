@@ -317,6 +317,10 @@ npm run test:manifest        # 17 VS Code manifest & architecture tests
 npm run package              # .vsix packaging
 ```
 
+### Historical 25-sample report
+
+`evaluation/reports/benchmark_report.json` is retained as an October 8, 2026 historical internal snapshot. It contains only 25 samples, is author-run, and has not received independent label review. Its machine-readable `evidenceStatus` marks it as historical. Do not use it as a current accuracy claim; the current reproducible held-out regression record is `evaluation/reports/held_out_results.json`, which is still author-labelled and also awaits independent review.
+
 ### Held-out corpus actual results and evidence limitations
 
 The current 40 labels were authored by the project maintainer and have not been independently adjudicated. Independent reproduction verifies that the detector produces the recorded outputs for these fixtures; it does not verify that the ground-truth labels are unbiased or representative of real repositories. The independent-review requirement remains open until external reviewers complete the protocol in `evaluation/REVIEW_GUIDE.md` and their findings are recorded.
